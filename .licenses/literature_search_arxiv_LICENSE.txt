@@ -1,0 +1,3 @@
+Timestamp: 2026-12-07T23:40:00+02:00
+Notification provided to user:
+This workspace used the arXiv literature search skill. Please review arXiv API Terms of Use at https://info.arxiv.org/help/api/index.html and always check the individual license of any retrieved paper for restrictions.
