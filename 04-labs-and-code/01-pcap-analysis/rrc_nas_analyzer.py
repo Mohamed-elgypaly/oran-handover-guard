@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""CLI RRC/NAS & MeasurementReport Trace Analyzer (Stage 2 & Stage 5 Lab Tool).
+"""CLI RRC/NAS, Binary 3GPP PDU & MeasurementReport Trace Analyzer (v1.1.0).
 
-Reads a JSON trace file (or runs the built-in benign vs StingRay PCI-spoofing lab demo)
-and outputs step-by-step Event A3 + O-RAN Physics Guard + RRC/NAS FSM verdicts.
+Supports three analysis modes:
+1. Built-in Virtual RAN Lab Demo (`python3 rrc_nas_analyzer.py`)
+2. Structured JSON trace audit (`python3 rrc_nas_analyzer.py --trace trace.json`)
+3. Raw 3GPP TS 24.301 / 24.501 / 44.018 hex PDU & `tshark -T json` dissector:
+   - `python3 rrc_nas_analyzer.py --hex-pdu 074b07 075501 063500 --fail-on-attack`
+   - `python3 rrc_nas_analyzer.py --tshark-json capture.json --fail-on-attack`
 """
 from __future__ import annotations
 
@@ -10,18 +14,23 @@ import argparse
 import json
 import os
 import sys
+from typing import List
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-for sub in ("03-detection-engine", "02-virtual-ran-lab"):
-    p = os.path.join(BASE_DIR, sub)
-    if p not in sys.path:
-        sys.path.insert(0, p)
+THIS_DIR = os.path.abspath(os.path.dirname(__file__))
+BASE_DIR = os.path.abspath(os.path.join(THIS_DIR, ".."))
+for sub in (THIS_DIR, os.path.join(BASE_DIR, "03-detection-engine"), os.path.join(BASE_DIR, "02-virtual-ran-lab")):
+    if sub not in sys.path:
+        sys.path.insert(0, sub)
 
 from handover_guard import (  # noqa: E402
     MeasurementSample,
     PhysicsHandoverGuard,
     ProtocolEvent,
     analyze_protocol_events,
+)
+from nas_pdu_dissector import (  # noqa: E402
+    dissect_pdu_sequence,
+    load_tshark_json_file,
 )
 from simulate_traces import (  # noqa: E402
     default_topology,
@@ -63,25 +72,57 @@ def run_demo() -> int:
     return 0
 
 
-def run_json_file(path: str) -> int:
-    payload = json.load(open(path, "r", encoding="utf-8"))
+def run_json_file(path: str, fail_on_attack: bool = False) -> int:
+    with open(path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
     guard = PhysicsHandoverGuard(default_topology())
     samples = [MeasurementSample(**s) for s in payload.get("measurements", [])]
     events = [ProtocolEvent(**e) for e in payload.get("protocol_events", [])]
+    m_verdicts = [guard.evaluate_measurement(s) for s in samples]
+    p_verdict = analyze_protocol_events(events)
     out = {
-        "measurement_verdicts": [guard.evaluate_measurement(s).__dict__ for s in samples],
-        "protocol_verdict": analyze_protocol_events(events),
+        "measurement_verdicts": [v.__dict__ for v in m_verdicts],
+        "protocol_verdict": p_verdict,
     }
     print(json.dumps(out, indent=2))
-    return 0
+    attack_detected = bool(p_verdict["malicious"]) or any(
+        v.event_a3_triggered and not v.allow_handover for v in m_verdicts
+    )
+    return 2 if (fail_on_attack and attack_detected) else 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="4G/5G/O-RAN Handover & Fake Base Station Trace Analyzer")
-    ap.add_argument("--trace", help="Optional path to JSON RRC/NAS & MeasurementReport trace file")
-    args = ap.parse_args()
+def run_dissected_events(events: List[ProtocolEvent], fail_on_attack: bool = False) -> int:
+    verdict = analyze_protocol_events(events)
+    out = {
+        "decoded_events": [ev.__dict__ for ev in events],
+        "protocol_verdict": verdict,
+    }
+    print(json.dumps(out, indent=2))
+    return 2 if (fail_on_attack and bool(verdict["malicious"])) else 0
+
+
+def main(argv: List[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="4G/5G/O-RAN Handover & 3GPP Binary NAS/RR Trace Analyzer")
+    ap.add_argument("--trace", help="Path to JSON RRC/NAS & MeasurementReport trace file")
+    ap.add_argument(
+        "--hex-pdu",
+        nargs="+",
+        metavar="HEX",
+        help="One or more raw 3GPP NAS-EPS / NAS-5GS / GSM-RR hex PDUs to dissect and evaluate",
+    )
+    ap.add_argument("--tshark-json", help="Path to `tshark -T json` packet export file")
+    ap.add_argument(
+        "--fail-on-attack",
+        action="store_true",
+        help="Exit with status code 2 if an active handover hijack or protocol downgrade is detected",
+    )
+    args = ap.parse_args(argv)
+    if args.hex_pdu:
+        return run_dissected_events(dissect_pdu_sequence(args.hex_pdu), fail_on_attack=args.fail_on_attack)
+    if args.tshark_json:
+        return run_dissected_events(load_tshark_json_file(args.tshark_json), fail_on_attack=args.fail_on_attack)
     if args.trace:
-        return run_json_file(args.trace)
+        return run_json_file(args.trace, fail_on_attack=args.fail_on_attack)
     return run_demo()
 
 
